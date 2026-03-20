@@ -209,7 +209,7 @@ One such rule is the Gamma rule. However, this rule requires to tune a gamma hyp
 For simplicity, we select a few values that can be manually evaluated by looking at the heatmaps.
 
 In contrast to the examples above, we take here advantage of the torch.fx graph manipulation capabilities introduced in :ref:`on_the_fly`.
-In ``lxt.models.openclip.attnlrp``, we define a set of functions that are present inside the OpenCLIP ViT-G-14 model and replace them with LXT-compatible functions (Take a look into it!).
+In ``lxt.explicit.models.openclip.attnlrp``, we define a set of functions that are present inside the OpenCLIP ViT-G-14 model and replace them with LXT-compatible functions (Take a look into it!).
 Further, we use the library ``Zennit`` to define rules for the Conv2d and Linear layers, because LXT does not support the ``Gamma`` rule yet and
 ``Zennit`` has more rules to choose from, e.g. ``ZPlus``, ``AlphaBeta``, ``Epsilon`` etc.
 
@@ -219,36 +219,52 @@ Hence, please install
 
     pip install zennit
     pip install open_clip_torch
+    pip install torchvision
 
 .. note::
    Graph tracing does not work for models that require gradient checkpointing at this moment!
+
+.. note::
+   CIFAR-10 does not contain a human/person class. For dataset-based examples it is therefore
+   easiest to start with a pair such as ``dog`` vs ``cat`` and optionally override the prompt
+   names if you want to compare a CIFAR-10 sample against another text concept.
 
 .. code-block:: python
 
     import torch
     import open_clip
     import itertools
-    from PIL import Image
+    from torchvision.datasets import CIFAR10
 
-    import lxt.explicit.functional as lf
-    from lxt.explicit.models.openclip import attnlrp
+    from lxt.explicit.models.openclip import (
+        attnlrp,
+        build_prompt_set,
+        heatmap_from_score,
+        load_cifar10_example,
+    )
     from zennit.composites import LayerMapComposite
     import zennit.rules as z_rules
     from zennit.image import imgify
 
 
-    device = 'cuda'
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
-    # Load the model and the tokenizer
+    # Load the model and tokenizer.
     model, _, preprocess = open_clip.create_model_and_transforms('ViT-g-14', pretrained='laion2b_s34b_b88k')
     model.eval()
     model = model.to(device)
 
     tokenizer = open_clip.get_tokenizer('ViT-g-14')
 
-    # Load an image and tokenize a text
-    text = tokenizer(['a beautiful LRP heatmap', 'a dog', 'a cat']).to(device)
-    image = preprocess(Image.open('docs/source/_static/cat_dog.jpg')).unsqueeze(0).to(device)
+    # Download CIFAR-10 on first run and pick the first dog image.
+    dataset = CIFAR10(root='data/cifar10', train=False, download=True)
+    pil_image, dataset_index, label = load_cifar10_example(dataset, 'dog', class_offset=0)
+
+    positive_prompts = build_prompt_set('dog')
+    negative_prompts = build_prompt_set('cat')
+    prompts = positive_prompts + negative_prompts
+    text = tokenizer(prompts).to(device)
+    image = preprocess(pil_image.convert('RGB')).unsqueeze(0).to(device)
 
     # trace the model with a dummy input
     # verbose=True prints all functions/layers found and replaced by LXT
@@ -261,7 +277,10 @@ Hence, please install
     # for Vision Transformer, we must perform a grid search for the best gamma hyperparameters
     # in general, it is enough to concentrate on the Conv2d and MLP layers
     # for simplicity we just use a few values that can be evaluated by hand & looking at the heatmaps
-    heatmaps = []
+    dog_ids = list(range(len(positive_prompts)))
+    cat_ids = list(range(len(positive_prompts), len(prompts)))
+    heatmaps_dog = []
+    heatmaps_cat = []
     for conv_gamma, lin_gamma in itertools.product([0.1, 0.5, 100], [0, 0.01, 0.05, 0.1, 1]):
 
         print("Gamma Conv2d:", conv_gamma, "Gamma Linear:", lin_gamma)
@@ -275,29 +294,28 @@ Hence, please install
         # register composite
         zennit_comp.register(traced)
 
-        # forward & backward pass
-        y = traced(image.requires_grad_(True), text)
-        logits = lf.matmul(y[0], y[1].transpose(0, 1))
-
-        # explain the dog class ("a dog")
-        image.grad = None
-        logits[0, 1].backward()
-
-        # normalize the heatmap
-        heatmap = image.grad[0].sum(0)
-        heatmap = heatmap / abs(heatmap).max()
-        heatmaps.append(heatmap.cpu().numpy())
+        # Each heatmap needs its own forward+backward pass with LXT.
+        heatmaps_dog.append(
+            heatmap_from_score(
+                traced,
+                image,
+                text,
+                lambda logits: logits[0, dog_ids].mean() - logits[0, cat_ids].mean(),
+            )
+        )
+        heatmaps_cat.append(
+            heatmap_from_score(
+                traced,
+                image,
+                text,
+                lambda logits: logits[0, cat_ids].mean() - logits[0, dog_ids].mean(),
+            )
+        )
 
         # zennit composites can be removed so that we can register a new one!
         zennit_comp.remove()
 
-    # save the heatmaps as a grid
-    imgify(heatmaps, vmin=-1, vmax=1, grid=(3, 5)).save('heatmap.png')
-
-.. raw:: html
-
-    <embed src="_static/cat_dog.jpg" width="480">
-
-.. raw:: html
-
-    <embed src="_static/cat_dog_gamma_search.png">
+    # save positive-only heatmaps
+    imgify(heatmaps_dog, vmin=0, vmax=1, grid=(3, 5), cmap='ffffff,ff0000').save('dog_vs_cat_grid.png')
+    imgify(heatmaps_cat, vmin=0, vmax=1, grid=(3, 5), cmap='ffffff,ff0000').save('cat_vs_dog_grid.png')
+    print('Explained CIFAR-10 sample', dataset_index, 'with label', dataset.classes[label])
